@@ -3,10 +3,12 @@ package traefik_cloudflare_plugin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/Vandebron/traefik-cloudflare-plugin/internal"
@@ -45,14 +47,48 @@ var (
 	}
 )
 
+const (
+	// refreshTimeout bounds one call to the Cloudflare API, so a stalled
+	// connection can never hang a refresh.
+	refreshTimeout = 10 * time.Second
+	// retryAfterError is how long to wait before trying again after a failed refresh.
+	retryAfterError = 5 * time.Minute
+)
+
 type cloudflareIPChecker struct {
 	refreshInterval   time.Duration
 	cloudflareBaseURL string
 
+	// client overrides internal.HTTPClient when set.
 	client *http.Client
 
+	mu          sync.RWMutex
 	cidrs       []*net.IPNet
 	lastRefresh time.Time
+	refreshing  bool
+}
+
+var (
+	sharedCheckersMu sync.Mutex
+	sharedCheckers   = map[time.Duration]*cloudflareIPChecker{}
+)
+
+// sharedCloudflareIPChecker returns one checker per refresh interval for the
+// whole plugin. Traefik builds a middleware instance for every router on
+// every configuration reload, so a checker per instance would call the
+// Cloudflare API once per router per reload.
+func sharedCloudflareIPChecker(refreshInterval time.Duration) *cloudflareIPChecker {
+	sharedCheckersMu.Lock()
+	defer sharedCheckersMu.Unlock()
+
+	if c, ok := sharedCheckers[refreshInterval]; ok {
+		return c
+	}
+
+	c := NewCloudflareIPChecker(withRefreshInterval(refreshInterval))
+	sharedCheckers[refreshInterval] = c
+
+	return c
 }
 
 type option func(*cloudflareIPChecker)
@@ -85,7 +121,6 @@ func NewCloudflareIPChecker(opts ...option) *cloudflareIPChecker {
 	c := &cloudflareIPChecker{
 		refreshInterval:   24 * time.Hour,
 		cloudflareBaseURL: "https://api.cloudflare.com/client/v4/ips",
-		client:            http.DefaultClient,
 		cidrs:             fallbackCIDRs.Data(),
 	}
 
@@ -131,19 +166,17 @@ func (c *staticIPChecker) CheckIP(ctx context.Context, ip net.IP) (bool, error) 
 	return false, nil
 }
 
-// CheckIP checks if the given IP is within the Cloudflare IP ranges.
+// CheckIP checks if the given IP is within the Cloudflare IP ranges. It never
+// blocks on the Cloudflare API: when the ranges are stale it starts a refresh
+// in the background and answers from the current ranges.
 func (c *cloudflareIPChecker) CheckIP(ctx context.Context, ip net.IP) (bool, error) {
-	if c.refreshInterval > 0 && internal.Now().Sub(c.lastRefresh) > c.refreshInterval {
-		err := c.Refresh(ctx)
-		if err != nil {
-			if len(c.cidrs) == 0 {
-				return false, fmt.Errorf("error: failed to refresh Cloudflare IPs: %w", err)
-			}
-			slog.Error(fmt.Sprintf("warning: failed to refresh Cloudflare IPs: %s, keep current cidrs", err))
-		}
-	}
+	c.RefreshAsync()
 
-	for _, cidr := range c.cidrs {
+	c.mu.RLock()
+	cidrs := c.cidrs
+	c.mu.RUnlock()
+
+	for _, cidr := range cidrs {
 		if cidr.Contains(ip) {
 			return true, nil
 		}
@@ -152,27 +185,60 @@ func (c *cloudflareIPChecker) CheckIP(ctx context.Context, ip net.IP) (bool, err
 	return false, nil
 }
 
-// Refresh fetches the latest Cloudflare IP ranges from the
-// Cloudflare API. If the API is unreachable, it falls back to
-// predefined IP ranges.
+// RefreshAsync starts a background refresh when the ranges are stale and no
+// refresh is running yet. With a refresh interval of 0 it fetches only once.
+func (c *cloudflareIPChecker) RefreshAsync() {
+	c.mu.Lock()
+	stale := c.lastRefresh.IsZero() ||
+		(c.refreshInterval > 0 && internal.Now().Sub(c.lastRefresh) > c.refreshInterval)
+	if c.refreshing || !stale {
+		c.mu.Unlock()
+		return
+	}
+	c.refreshing = true
+	c.mu.Unlock()
+
+	go func() {
+		defer func() {
+			c.mu.Lock()
+			c.refreshing = false
+			c.mu.Unlock()
+		}()
+
+		// Not the request or middleware context: the refresh outlives both.
+		ctx, cancel := context.WithTimeout(context.Background(), refreshTimeout)
+		defer cancel()
+
+		if err := c.Refresh(ctx); err != nil {
+			slog.Error(fmt.Sprintf("warning: failed to refresh Cloudflare IPs: %s, keep current cidrs", err))
+		}
+	}()
+}
+
+// Refresh fetches the latest Cloudflare IP ranges from the Cloudflare API.
+// On any failure it keeps the current ranges and retries after retryAfterError.
 func (c *cloudflareIPChecker) Refresh(ctx context.Context) error {
+	c.mu.Lock()
+	c.lastRefresh = internal.Now().Add(retryAfterError - c.refreshInterval)
+	c.mu.Unlock()
 
 	req, err := http.NewRequestWithContext(ctx,
 		http.MethodGet,
 		c.cloudflareBaseURL,
 		nil,
 	)
-
-	c.lastRefresh = internal.Now().Add(5*time.Minute - c.refreshInterval)
-
 	if err != nil {
 		return err
 	}
 
-	res, err := c.client.Do(req)
+	client := c.client
+	if client == nil {
+		client = internal.HTTPClient
+	}
+
+	res, err := client.Do(req)
 	if err != nil {
-		slog.Error(fmt.Sprintf("warning: failed to reach Cloudflare API: %s, keep current cidrs", err))
-		return err
+		return fmt.Errorf("failed to reach Cloudflare API: %w", err)
 	}
 	defer res.Body.Close()
 
@@ -187,8 +253,16 @@ func (c *cloudflareIPChecker) Refresh(ctx context.Context) error {
 		return err
 	}
 
-	c.cidrs = resp.Data()
+	cidrs := resp.Data()
+	if len(cidrs) == 0 {
+		return errors.New("Cloudflare API returned no IP ranges")
+	}
+
+	c.mu.Lock()
+	c.cidrs = cidrs
 	c.lastRefresh = internal.Now()
+	c.mu.Unlock()
+
 	return nil
 }
 

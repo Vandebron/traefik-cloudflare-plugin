@@ -20,16 +20,8 @@ func TestCloudflare(t *testing.T) {
 	log.SetOutput(io.Discard)
 
 	t.Run("automatic CIDRs", func(t *testing.T) {
-		dc := http.DefaultClient
-		defer func() {
-			http.DefaultClient = dc
-		}()
-
-		http.DefaultClient = &http.Client{
-			Transport: &staticJsonTransport{
-				Response: `{"result":{"ipv4_cidrs":["172.16.0.0/12"],"ipv6_cidrs":["2001:db8:2::/47"],"etag":"ffffffffffffffffffffffffffffffff"},"success":true,"errors":[],"messages":[]}`,
-			},
-		}
+		restore := useCloudflareAPI(t, `{"result":{"ipv4_cidrs":["172.16.0.0/12"],"ipv6_cidrs":["2001:db8:2::/47"],"etag":"ffffffffffffffffffffffffffffffff"},"success":true,"errors":[],"messages":[]}`)
+		defer restore()
 
 		cfg := cloudflare.CreateConfig()
 		cfg.TrustedCIDRs = nil
@@ -43,72 +35,36 @@ func TestCloudflare(t *testing.T) {
 		handler, err := cloudflare.New(ctx, next, cfg, "cloudflare")
 		require.NoError(t, err)
 
+		// New only starts the fetch; the first request triggers nothing new.
+		cloudflare.WaitRefresh()
+
 		t.Run("allowed ipv4", func(t *testing.T) {
-			req := &http.Request{
-				RemoteAddr: "172.16.1.1:42",
-			}
-
-			rr := httptest.NewRecorder()
-			handler.ServeHTTP(rr, req)
-
-			res := rr.Result()
-			require.Equal(t, http.StatusOK, res.StatusCode)
+			require.Equal(t, http.StatusOK, serve(handler, "172.16.1.1:42"))
 		})
 
 		t.Run("disallowed ipv4", func(t *testing.T) {
-			req := &http.Request{
-				RemoteAddr: "172.15.1.1:42",
-			}
-
-			rr := httptest.NewRecorder()
-			handler.ServeHTTP(rr, req)
-
-			res := rr.Result()
-			require.Equal(t, http.StatusForbidden, res.StatusCode)
+			require.Equal(t, http.StatusForbidden, serve(handler, "172.15.1.1:42"))
 		})
 
 		t.Run("allowed ipv6", func(t *testing.T) {
-			req := &http.Request{
-				RemoteAddr: "[2001:db8:2:2::1]:42",
-			}
-
-			rr := httptest.NewRecorder()
-			handler.ServeHTTP(rr, req)
-
-			res := rr.Result()
-			require.Equal(t, http.StatusOK, res.StatusCode)
+			require.Equal(t, http.StatusOK, serve(handler, "[2001:db8:2:2::1]:42"))
 		})
 
 		t.Run("disallowed ipv6", func(t *testing.T) {
-			req := &http.Request{
-				RemoteAddr: "[2001:db8:1:2::1]:42",
-			}
-
-			rr := httptest.NewRecorder()
-			handler.ServeHTTP(rr, req)
-
-			res := rr.Result()
-			require.Equal(t, http.StatusForbidden, res.StatusCode)
+			require.Equal(t, http.StatusForbidden, serve(handler, "[2001:db8:1:2::1]:42"))
 		})
 	})
 
 	t.Run("automatic CIDRs periodic update", func(t *testing.T) {
-		dc := http.DefaultClient
-		defer func() {
-			http.DefaultClient = dc
-		}()
+		restore := useCloudflareAPI(t, `{"result":{"ipv4_cidrs":["172.16.0.0/12"],"ipv6_cidrs":["2001:db8:2::/47"],"etag":"ffffffffffffffffffffffffffffffff"},"success":true,"errors":[],"messages":[]}`)
+		defer restore()
 
 		now := ptime(time.Date(2010, time.January, 1, 0, 0, 0, 0, time.UTC))
-
+		origNow := internal.Now
 		internal.Now = func() time.Time {
 			return *now
 		}
-
-		http.DefaultClient = &http.Client{
-			Transport: &staticJsonTransport{
-				Response: `{"result":{"ipv4_cidrs":["172.16.0.0/12"],"ipv6_cidrs":["2001:db8:2::/47"],"etag":"ffffffffffffffffffffffffffffffff"},"success":true,"errors":[],"messages":[]}`,
-			},
-		}
+		defer func() { internal.Now = origNow }()
 
 		cfg := cloudflare.CreateConfig()
 		cfg.TrustedCIDRs = nil
@@ -121,98 +77,77 @@ func TestCloudflare(t *testing.T) {
 
 		handler, err := cloudflare.New(ctx, next, cfg, "cloudflare")
 		require.NoError(t, err)
-
-		http.DefaultClient = &http.Client{
-			Transport: &staticJsonTransport{
-				Response: `{"result":null,"success":false,"errors":[{"code":1000,"message":"ERR"}],"messages":[]}`,
-			},
-		}
+		cloudflare.WaitRefresh()
 
 		t.Run("initially up-to-date", func(t *testing.T) {
-			req := &http.Request{
-				RemoteAddr: "172.16.1.1:42",
-			}
-
-			rr := httptest.NewRecorder()
-			handler.ServeHTTP(rr, req)
-
-			res := rr.Result()
-			require.Equal(t, http.StatusOK, res.StatusCode)
+			require.Equal(t, http.StatusOK, serve(handler, "172.16.1.1:42"))
 		})
 
-		t.Run("expired with error and cidrs", func(t *testing.T) {
+		t.Run("expired with error keeps cidrs", func(t *testing.T) {
+			internal.HTTPClient = jsonClient(`{"result":null,"success":false,"errors":[{"code":1000,"message":"ERR"}],"messages":[]}`)
 			now = ptime(now.Add(time.Hour))
 
-			req := &http.Request{
-				RemoteAddr: "172.16.1.1:42",
-			}
-
-			rr := httptest.NewRecorder()
-			handler.ServeHTTP(rr, req)
-
-			res := rr.Result()
-			require.Equal(t, http.StatusOK, res.StatusCode)
+			require.Equal(t, http.StatusOK, serve(handler, "172.16.1.1:42"))
+			cloudflare.WaitRefresh()
+			require.Equal(t, http.StatusOK, serve(handler, "172.16.1.1:42"))
 		})
 
-		t.Run("up-to-date after error", func(t *testing.T) {
-			req := &http.Request{
-				RemoteAddr: "172.16.1.1:42",
-			}
-
-			rr := httptest.NewRecorder()
-			handler.ServeHTTP(rr, req)
-
-			res := rr.Result()
-			require.Equal(t, http.StatusOK, res.StatusCode)
-		})
-
-		t.Run("expired with empty cidrs uses fallback", func(t *testing.T) {
+		t.Run("expired with empty cidrs keeps cidrs", func(t *testing.T) {
+			internal.HTTPClient = jsonClient(`{"result":{"ipv4_cidrs":[],"ipv6_cidrs":[],"etag":"ffffffffffffffffffffffffffffffff"},"success":true,"errors":[],"messages":[]}`)
 			now = ptime(now.Add(time.Hour))
 
-			http.DefaultClient = &http.Client{
-				Transport: &staticJsonTransport{
-					Response: `{"result":{"ipv4_cidrs":[],"ipv6_cidrs":[],"etag":"ffffffffffffffffffffffffffffffff"},"success":true,"errors":[],"messages":[]}`,
-				},
-			}
-
-			req := &http.Request{
-				RemoteAddr: "172.16.1.1:42",
-			}
-
-			rr1 := httptest.NewRecorder()
-			handler.ServeHTTP(rr1, req)
-
-			res1 := rr1.Result()
-			require.Equal(t, http.StatusOK, res1.StatusCode)
-
-			now = ptime(now.Add(time.Hour))
-
-			rr2 := httptest.NewRecorder()
-			handler.ServeHTTP(rr2, req)
-
-			res2 := rr2.Result()
-			require.Equal(t, http.StatusOK, res2.StatusCode)
+			require.Equal(t, http.StatusOK, serve(handler, "172.16.1.1:42"))
+			cloudflare.WaitRefresh()
+			require.Equal(t, http.StatusOK, serve(handler, "172.16.1.1:42"))
 		})
 
-		t.Run("expired", func(t *testing.T) {
+		t.Run("expired picks up new cidrs", func(t *testing.T) {
+			internal.HTTPClient = jsonClient(`{"result":{"ipv4_cidrs":["10.0.0.0/8"],"ipv6_cidrs":[],"etag":"ffffffffffffffffffffffffffffffff"},"success":true,"errors":[],"messages":[]}`)
 			now = ptime(now.Add(time.Hour))
 
-			http.DefaultClient = &http.Client{
-				Transport: &staticJsonTransport{
-					Response: `{"result":{"ipv4_cidrs":["172.16.0.0/12"],"ipv6_cidrs":["2001:db8:2::/47"],"etag":"ffffffffffffffffffffffffffffffff"},"success":true,"errors":[],"messages":[]}`,
-				},
-			}
-
-			req := &http.Request{
-				RemoteAddr: "172.16.1.1:42",
-			}
-
-			rr := httptest.NewRecorder()
-			handler.ServeHTTP(rr, req)
-
-			res := rr.Result()
-			require.Equal(t, http.StatusOK, res.StatusCode)
+			// Served from the old ranges while the refresh runs.
+			require.Equal(t, http.StatusOK, serve(handler, "172.16.1.1:42"))
+			cloudflare.WaitRefresh()
+			require.Equal(t, http.StatusOK, serve(handler, "10.1.1.1:42"))
+			require.Equal(t, http.StatusForbidden, serve(handler, "172.16.1.1:42"))
 		})
+	})
+
+	t.Run("hanging Cloudflare API blocks neither New nor requests", func(t *testing.T) {
+		release := make(chan struct{})
+		orig := internal.HTTPClient
+		internal.HTTPClient = &http.Client{Transport: &hangingTransport{release: release}}
+		cloudflare.ResetSharedCheckers()
+		defer func() {
+			close(release)
+			cloudflare.WaitRefresh()
+			internal.HTTPClient = orig
+		}()
+
+		cfg := cloudflare.CreateConfig()
+		cfg.TrustedCIDRs = nil
+		cfg.OverwriteRequestHeader = false
+
+		next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
+
+		done := make(chan struct{})
+		var handler http.Handler
+		go func() {
+			defer close(done)
+			var err error
+			handler, err = cloudflare.New(context.Background(), next, cfg, "cloudflare")
+			require.NoError(t, err)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("New blocked on the Cloudflare API")
+		}
+
+		// Answered from the fallback ranges while the refresh hangs.
+		require.Equal(t, http.StatusOK, serve(handler, "173.245.48.1:42"))
+		require.Equal(t, http.StatusForbidden, serve(handler, "172.15.1.1:42"))
 	})
 
 	t.Run("static CIDRs", func(t *testing.T) {
@@ -609,6 +544,47 @@ func makeHeaders(m map[string]string) http.Header {
 	}
 
 	return res
+}
+
+// useCloudflareAPI points the plugin at a fake Cloudflare API returning resp,
+// with fresh shared checkers. Call the returned func to restore.
+func useCloudflareAPI(t *testing.T, resp string) func() {
+	t.Helper()
+
+	orig := internal.HTTPClient
+	internal.HTTPClient = jsonClient(resp)
+	cloudflare.ResetSharedCheckers()
+
+	return func() {
+		cloudflare.WaitRefresh()
+		internal.HTTPClient = orig
+		cloudflare.ResetSharedCheckers()
+	}
+}
+
+func jsonClient(resp string) *http.Client {
+	return &http.Client{Transport: &staticJsonTransport{Response: resp}}
+}
+
+func serve(h http.Handler, remoteAddr string) int {
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, &http.Request{RemoteAddr: remoteAddr})
+
+	return rr.Result().StatusCode
+}
+
+// hangingTransport never answers until release is closed or the request is cancelled.
+type hangingTransport struct {
+	release chan struct{}
+}
+
+func (t *hangingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	select {
+	case <-t.release:
+	case <-r.Context().Done():
+	}
+
+	return nil, r.Context().Err()
 }
 
 type staticJsonTransport struct {
