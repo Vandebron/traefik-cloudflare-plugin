@@ -1,0 +1,46 @@
+on:
+  push:
+    branches:
+      - "main"
+  pull_request:
+  # New vulnerabilities are published every day, also for code that has not
+  # changed. Scan main every week so they show up without a push.
+  schedule:
+    - cron: "0 6 * * 1"
+name: Security
+permissions: {}
+jobs:
+  gosec:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run Gosec Security Scanner
+        uses: securego/gosec@3e309094c05c469c5b2b2c6c07a8514f24a639f0 # v2.31.0
+        with:
+          args: ./...
+  govulncheck:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Traefik interprets the plugin with Yaegi and its own Go standard
+      # library, so the Go version in go.mod is not what runs in production.
+      # Scan against the latest patched Go release instead.
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
+      # Fails only when our code calls a vulnerable function, in a dependency
+      # or in the Go standard library.
+      - name: Run govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...

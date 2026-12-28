@@ -146,7 +146,7 @@ func (c *Cloudflare) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for i := 0; i < len(ipList); i++ {
 		sip := net.ParseIP(ipList[i])
 		if sip == nil {
-			slog.Debug(fmt.Sprintf("debug: bad ip %s", ipList[i]))
+			slog.Debug("debug: bad ip", "ip", ipList[i])
 			code := http.StatusBadRequest
 			http.Error(w, fmt.Sprintf("cf:bad ip %s", ipList[i]), code)
 			return
@@ -178,7 +178,7 @@ func (c *Cloudflare) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !allowed {
-		slog.Debug(fmt.Sprintf("debug: deny request from: %s", strings.Join(ipList, ",")))
+		slog.Debug("debug: deny request", "ips", ipList)
 		code := http.StatusForbidden
 		http.Error(w, fmt.Sprintf("cf:%s", http.StatusText(code)), code)
 		return
