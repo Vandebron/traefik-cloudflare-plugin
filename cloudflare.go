@@ -95,19 +95,11 @@ func New(ctx context.Context, next http.Handler, config *Config, name string) (h
 			ri = minRefresh
 		}
 
-		checker := NewCloudflareIPChecker(
-			withRefreshInterval(ri),
-		)
-
-		err = checker.Refresh(ctx)
-		if checker.cidrs == nil {
-			return nil, fmt.Errorf("failed to get Cloudflare IPs: %w", err)
-		}
-
-		// Log a warning if the initial refresh failed
-		if err != nil {
-			slog.Error(fmt.Sprintf("error: failed to refresh Cloudflare IPs: %v, continue with current cidrs", err))
-		}
+		// Never fetch here: Traefik calls New while it builds the routers, and
+		// a slow or stalled Cloudflare API would block every configuration
+		// reload. Start from the fallback ranges and refresh in the background.
+		checker := sharedCloudflareIPChecker(ri)
+		checker.RefreshAsync()
 
 		c.trustedChecker = checker
 	}
