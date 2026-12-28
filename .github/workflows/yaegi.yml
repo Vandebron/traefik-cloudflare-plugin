@@ -1,0 +1,51 @@
+name: Yaegi
+# Traefik does not compile plugins: it interprets them with Yaegi. Code that
+# compiles and passes `go test` can still fail there, and Traefik would then
+# fail to load the middleware. Load the plugin in Yaegi, like Traefik does,
+# and send it a few requests (.github/yaegi-check/main.go).
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+permissions: {}
+env:
+  # Keep in line with the Yaegi version in the go.mod of the Traefik release
+  # that runs in platform-infra (Traefik Hub v3.21.16 = Traefik v3.7.22).
+  YAEGI_VERSION: v0.16.3
+jobs:
+  plugin-load:
+    name: Load plugin in Yaegi
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: ${{ github.workspace }}/go/src/github.com/${{ github.repository }}
+    env:
+      # Traefik loads plugins in GOPATH mode, from vendor/.
+      GOPATH: ${{ github.workspace }}/go
+      GO111MODULE: "off"
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: go/src/github.com/${{ github.repository }}
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
+          cache: false
+      - name: Install Yaegi
+        env:
+          GO111MODULE: "on"
+        run: go install "github.com/traefik/yaegi/cmd/yaegi@${YAEGI_VERSION}"
+      # Yaegi can stop a program early without an error, so require the last
+      # line that the check prints when every request passed.
+      - name: Load the plugin and send requests
+        run: |
+          set -o pipefail
+          "${GOPATH}/bin/yaegi" run .github/yaegi-check/main.go | tee yaegi-check.log
+          grep -q '^yaegi-check: all [0-9]* requests passed$' yaegi-check.log
